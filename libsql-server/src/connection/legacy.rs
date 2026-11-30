@@ -165,6 +165,7 @@ where
 
 pub struct LegacyConnection<T> {
     pub(super) inner: Arc<Mutex<CoreConnection<WrappedWal<T, ManagedConnectionWal>>>>,
+    config_store: MetaStoreHandle,
 }
 
 #[cfg(test)]
@@ -195,6 +196,7 @@ impl<T> Clone for LegacyConnection<T> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            config_store: self.config_store.clone(),
         }
     }
 }
@@ -322,6 +324,7 @@ where
         connection_manager: ConnectionManager,
         make_wal: Arc<dyn Fn() -> InnerWalManager + Sync + Send + 'static>,
     ) -> crate::Result<Self> {
+        let conn_config_store = config_store.clone();
         let (conn, id) = tokio::task::spawn_blocking({
             let connection_manager = connection_manager.clone();
             move || -> crate::Result<_> {
@@ -335,7 +338,7 @@ where
                     wal,
                     stats,
                     broadcaster,
-                    config_store,
+                    conn_config_store,
                     builder_config,
                     current_frame_no_receiver,
                     block_writes,
@@ -366,7 +369,10 @@ where
 
         connection_manager.register_connection(&inner, id);
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            config_store,
+        })
     }
 
     pub async fn execute<B: QueryResultBuilder>(
@@ -375,10 +381,7 @@ where
         ctx: RequestContext,
         builder: B,
     ) -> Result<B> {
-        let inner = self.inner.clone();
-        let config = tokio::task::spawn_blocking(move || inner.lock().config())
-            .await
-            .unwrap();
+        let config = self.config_store.get();
         check_program_auth(&ctx, &pgm, &config).await?;
         let conn = self.inner.clone();
         CoreConnection::run_async(conn, pgm, builder).await
@@ -446,5 +449,94 @@ where
     fn with_raw<R>(&self, f: impl FnOnce(&mut rusqlite::Connection) -> R) -> R {
         let mut inner = self.inner.lock();
         f(inner.raw_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::authenticated::LegacyAuth;
+    use crate::auth::{Authenticated, Permission};
+    use crate::connection::config::DatabaseConfig;
+    use crate::connection::program::{Program, Step};
+    use crate::namespace::meta_store::MetaStore;
+    use crate::namespace::NamespaceName;
+    use crate::query::{Params, Query};
+    use crate::query_analysis::Statement;
+    use crate::query_result_builder::IgnoreResult;
+    use libsql_sys::wal::Sqlite3WalManager;
+
+    #[tokio::test]
+    async fn execute_reads_config_without_locking_inner() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_store = MetaStoreHandle::new_test();
+        let conn = LegacyConnection::new(
+            dir.path().to_owned(),
+            Arc::new([]),
+            libsql_sys::wal::wrapper::PassthroughWalWrapper,
+            Default::default(),
+            Default::default(),
+            config_store.clone(),
+            QueryBuilderConfig::default(),
+            Arc::new(|| None),
+            Default::default(),
+            Arc::new(|_| unreachable!()),
+            ConnectionManager::new(TXN_TIMEOUT),
+            Arc::new(Sqlite3WalManager::default),
+        )
+        .await
+        .unwrap();
+
+        // Update config to attach a shared schema (which makes check_program_auth require
+        // ddl_permitted on DDL statements). Verify execute observes the update directly via
+        // config_store without touching inner.lock().
+        let mut cfg = DatabaseConfig::default();
+        cfg.shared_schema_name = Some("shared".into());
+        config_store.store(Arc::new(cfg)).await.unwrap();
+
+        let (maker, manager) =
+            crate::namespace::meta_store::metastore_connection_maker(None, dir.path())
+                .await
+                .unwrap();
+        let meta = MetaStore::new(
+            Default::default(),
+            dir.path(),
+            maker().unwrap(),
+            manager,
+            crate::database::DatabaseKind::Primary,
+        )
+        .await
+        .unwrap();
+        let ctx = RequestContext::new(
+            Authenticated::Legacy(LegacyAuth {
+                namespace: None,
+                perm: Permission::Write,
+            }),
+            NamespaceName::default(),
+            meta,
+        );
+        let stmt = Statement::parse("CREATE TABLE t (x INT)")
+            .next()
+            .unwrap()
+            .unwrap();
+        let pgm = Program::new(vec![Step {
+            cond: None,
+            query: Query {
+                stmt,
+                params: Params::empty(),
+                want_rows: false,
+            },
+        }]);
+
+        // Hold inner lock across execute(): since config lookup no longer acquires inner.lock(),
+        // check_program_auth must reject DDL with Forbidden immediately instead of deadlocking.
+        let _guard = conn.inner.lock();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conn.execute(pgm, ctx, IgnoreResult),
+        )
+        .await
+        .expect("execute must not block on inner.lock() while checking config");
+        assert!(matches!(res, Err(Error::Forbidden(_))));
     }
 }

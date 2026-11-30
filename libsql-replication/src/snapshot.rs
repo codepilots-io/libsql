@@ -59,15 +59,18 @@ impl SnapshotFile {
         })
     }
 
-    pub fn into_stream_mut(mut self) -> impl Stream<Item = Result<FrameMut, Error>> {
+    pub fn into_stream_mut(self) -> impl Stream<Item = Result<FrameMut, Error>> {
+        let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, self.file);
+        let frame_count = self.header.frame_count.get();
+        let encryptor = self.encryptor;
         async_stream::try_stream! {
             let mut previous_frame_no = None;
-            for _ in 0..self.header.frame_count.get() {
+            for _ in 0..frame_count {
                 let mut frame: MaybeUninit<FrameBorrowed> = MaybeUninit::uninit();
                 let buf = unsafe { std::slice::from_raw_parts_mut(frame.as_mut_ptr() as *mut u8, size_of::<FrameBorrowed>()) };
-                self.file.read_exact(buf).await?;
+                reader.read_exact(buf).await?;
                 let mut frame = unsafe { frame.assume_init() };
-                if let Some(encryptor) = &self.encryptor {
+                if let Some(encryptor) = &encryptor {
                     encryptor.decrypt(frame.page_mut()).map_err(|_| Error::InvalidSnapshot)?;
                 }
 

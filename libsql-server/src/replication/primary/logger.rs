@@ -4,20 +4,18 @@ use std::io::Write;
 use std::mem::size_of;
 use std::os::unix::prelude::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{bail, ensure};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use libsql_replication::frame::{Frame, FrameBorrowed, FrameHeader, FrameMut};
 use libsql_replication::snapshot::SnapshotFile;
 use libsql_sys::EncryptionConfig;
 use once_cell::sync::Lazy;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rusqlite::ffi::SQLITE_CHECKPOINT_TRUNCATE;
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
-use tokio_stream::Stream;
 use uuid::Uuid;
 use zerocopy::byteorder::little_endian::{
     I32 as li32, U128 as lu128, U16 as lu16, U32 as lu32, U64 as lu64,
@@ -83,7 +81,11 @@ pub struct LogFile {
 
     /// Encryption layer
     encryption: Option<FrameEncryptor>,
-    encryption_buf: BytesMut,
+    /// Reusable scratch buffer for bounded batched frame writes
+    write_buf: Vec<u8>,
+    /// Test-only hook to fail after N successful chunk flushes in `flush_write_buf`
+    #[cfg(test)]
+    fail_after_write_chunks: Option<usize>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -99,6 +101,10 @@ pub enum LogReadError {
 impl LogFile {
     /// size of a single frame
     pub const FRAME_SIZE: usize = size_of::<FrameHeader>() + LIBSQL_PAGE_SIZE as usize;
+    /// maximum number of frames buffered per `write_all_at` chunk (~1 MiB)
+    pub(crate) const WRITE_BATCH_MAX_FRAMES: usize = 256;
+    /// maximum capacity retained on `write_buf` after a write completes (16 frames, ~66 KiB)
+    const WRITE_BUF_RETAIN_CAP: usize = 16 * Self::FRAME_SIZE;
 
     pub fn new(
         file: File,
@@ -126,11 +132,6 @@ impl LogFile {
             Self::read_header(&file)?
         };
 
-        let encryption_buf = if encryption.is_some() {
-            BytesMut::with_capacity(LIBSQL_PAGE_SIZE as usize)
-        } else {
-            BytesMut::new()
-        };
         let mut this = Self {
             file,
             header,
@@ -141,7 +142,9 @@ impl LogFile {
             uncommitted_checksum: 0,
             commited_checksum: 0,
             encryption,
-            encryption_buf,
+            write_buf: Vec::new(),
+            #[cfg(test)]
+            fail_after_write_chunks: None,
         };
 
         if file_end == 0 {
@@ -237,63 +240,133 @@ impl LogFile {
         }))
     }
 
-    // NOTICE: Frames are yielded as is, without decrypting their contents. Headers are not encrypted anyway.
-    pub fn into_not_decrypted_rev_stream_mut(self) -> impl Stream<Item = anyhow::Result<FrameMut>> {
-        let mut current_frame_offset = self.header.frame_count.get();
-        let file = Arc::new(Mutex::new(self));
-        async_stream::try_stream! {
-            loop {
-                if current_frame_offset == 0 {
-                    break;
-                }
-                current_frame_offset -= 1;
-                let read_byte_offset = Self::absolute_byte_offset(current_frame_offset);
-                let frame = tokio::task::spawn_blocking({
-                    let file = file.clone();
-                    move || file.lock().read_not_decrypted_frame_byte_offset_mut(read_byte_offset)
-                }).await??;
-                yield frame
-            }
-        }
-    }
-
-    fn compute_checksum(&self, page: &WalPage) -> u64 {
-        let mut digest = CRC_64_GO_ISO.digest_with_initial(self.uncommitted_checksum);
-        digest.update(&page.data);
-        digest.finalize()
-    }
-
     pub fn push_page(&mut self, page: &WalPage) -> anyhow::Result<()> {
-        let checksum = self.compute_checksum(page);
-        let data = if let Some(encryption) = &self.encryption {
-            self.encryption_buf.clear();
-            self.encryption_buf.extend_from_slice(&page.data);
-            encryption.encrypt(self.encryption_buf.as_mut())?;
-            self.encryption_buf.as_ref()
-        } else {
-            &page.data
-        };
-        let frame = Frame::from_parts(
-            &FrameHeader {
-                frame_no: self.next_frame_no().into(),
-                checksum: checksum.into(),
-                page_no: page.page_no.into(),
-                size_after: page.size_after.into(),
-            },
-            &data,
-        );
+        self.push_pages_batched(std::iter::once((
+            page.page_no,
+            page.size_after,
+            page.data.as_ref(),
+        )))
+    }
 
+    pub fn write_pages(&mut self, pages: &[WalPage]) -> anyhow::Result<()> {
+        self.push_pages_batched(
+            pages
+                .iter()
+                .map(|p| (p.page_no, p.size_after, p.data.as_ref())),
+        )
+    }
+
+    /// Write raw WAL pages from an iterator, setting `size_after` only on the final frame.
+    pub fn write_raw_pages<'a, I>(&mut self, pages: I, size_after: u32) -> anyhow::Result<()>
+    where
+        I: IntoIterator<Item = (u32, &'a [u8])>,
+    {
+        let mut iter = pages.into_iter().peekable();
+        self.push_pages_batched(std::iter::from_fn(move || {
+            let (page_no, data) = iter.next()?;
+            let frame_size_after = if iter.peek().is_none() { size_after } else { 0 };
+            Some((page_no, frame_size_after, data))
+        }))
+    }
+
+    fn flush_write_buf(&mut self, chunk_frames: u64, chunk_checksum: u64) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(remaining) = self.fail_after_write_chunks.as_mut() {
+            if *remaining == 0 {
+                self.write_buf.clear();
+                bail!("injected chunk write failure");
+            }
+            *remaining -= 1;
+        }
         let byte_offset = self.next_byte_offset();
-        tracing::trace!(
-            "writing frame {} at offset {byte_offset}",
-            frame.header().frame_no
-        );
-        self.file.write_all_at(frame.as_bytes(), byte_offset)?;
-
-        self.uncommitted_frame_count += 1;
-        self.uncommitted_checksum = checksum;
-
+        let res = self.file.write_all_at(&self.write_buf, byte_offset);
+        self.write_buf.clear();
+        res?;
+        self.uncommitted_frame_count += chunk_frames;
+        self.uncommitted_checksum = chunk_checksum;
         Ok(())
+    }
+
+    fn push_pages_batched<'a>(
+        &mut self,
+        pages: impl Iterator<Item = (u32, u32, &'a [u8])>,
+    ) -> anyhow::Result<()> {
+        let mut checksum = self.uncommitted_checksum;
+        let mut frame_no = self.next_frame_no();
+        let mut chunk_frames: u64 = 0;
+        self.write_buf.clear();
+        let initial_frames = pages.size_hint().0.min(Self::WRITE_BATCH_MAX_FRAMES);
+        if initial_frames > 0 {
+            self.write_buf.reserve(initial_frames * Self::FRAME_SIZE);
+        }
+
+        let result = (|| -> anyhow::Result<()> {
+            for (page_no, size_after, data) in pages {
+                assert_eq!(
+                    data.len(),
+                    LIBSQL_PAGE_SIZE as usize,
+                    "invalid page size: expected {}, got {}",
+                    LIBSQL_PAGE_SIZE,
+                    data.len()
+                );
+
+                // For iterators without a size hint (e.g. SQLite's PageHdrIter linked list),
+                // reserve the 16-frame retain budget on frame 0 and grow once to the full
+                // chunk cap if a transaction exceeds 16 frames instead of doubling repeatedly.
+                if chunk_frames == 0 && self.write_buf.capacity() < Self::WRITE_BUF_RETAIN_CAP {
+                    self.write_buf.reserve(Self::WRITE_BUF_RETAIN_CAP);
+                } else if chunk_frames == 16
+                    && self.write_buf.capacity() < Self::WRITE_BATCH_MAX_FRAMES * Self::FRAME_SIZE
+                {
+                    let target = Self::WRITE_BATCH_MAX_FRAMES * Self::FRAME_SIZE;
+                    self.write_buf
+                        .reserve(target.saturating_sub(self.write_buf.len()));
+                }
+
+                let mut digest = CRC_64_GO_ISO.digest_with_initial(checksum);
+                digest.update(data);
+                checksum = digest.finalize();
+
+                let header = FrameHeader {
+                    frame_no: frame_no.into(),
+                    checksum: checksum.into(),
+                    page_no: page_no.into(),
+                    size_after: size_after.into(),
+                };
+                tracing::trace!("buffering frame {}", header.frame_no);
+
+                let frame_start = self.write_buf.len();
+                self.write_buf.extend_from_slice(header.as_bytes());
+                let page_start = self.write_buf.len();
+                self.write_buf.extend_from_slice(data);
+                if let Some(encryption) = &self.encryption {
+                    if let Err(e) = encryption.encrypt(&mut self.write_buf[page_start..]) {
+                        self.write_buf.truncate(frame_start);
+                        return Err(e.into());
+                    }
+                }
+
+                frame_no += 1;
+                chunk_frames += 1;
+
+                if chunk_frames >= Self::WRITE_BATCH_MAX_FRAMES as u64 {
+                    self.flush_write_buf(chunk_frames, checksum)?;
+                    chunk_frames = 0;
+                }
+            }
+
+            if chunk_frames > 0 {
+                self.flush_write_buf(chunk_frames, checksum)?;
+            }
+
+            Ok(())
+        })();
+
+        self.write_buf.clear();
+        if self.write_buf.capacity() > Self::WRITE_BUF_RETAIN_CAP {
+            self.write_buf = Vec::new();
+        }
+        result
     }
 
     /// offset in bytes at which to write the next frame
@@ -324,7 +397,7 @@ impl LogFile {
     /// Returns bytes representing a WalFrame for frame `frame_no`
     ///
     /// If the requested frame is before the first frame in the log, or after the last frame,
-    /// Ok(None) is returned.
+    /// an appropriate `LogReadError` is returned.
     pub fn frame(&self, frame_no: FrameNo) -> std::result::Result<Frame, LogReadError> {
         if frame_no < self.header.start_frame_no.get() {
             return Err(LogReadError::SnapshotRequired);
@@ -337,6 +410,71 @@ impl LogFile {
         let frame = self.read_frame_byte_offset_mut(self.byte_offset(frame_no)?.unwrap())?;
 
         Ok(frame.into())
+    }
+
+    /// Reads up to `max_frames` contiguous raw (still-encrypted) frames starting at `frame_no`
+    /// in a single `read_exact_at` syscall. On a mid-batch read error (e.g. truncated tail),
+    /// falls back to reading the valid prefix frame-by-frame so preceding valid frames can be
+    /// delivered before surfacing the error.
+    pub(crate) fn read_raw_frames_batch(
+        &self,
+        frame_no: FrameNo,
+        max_frames: usize,
+    ) -> std::result::Result<(Vec<u8>, Option<FrameEncryptor>, Option<LogReadError>), LogReadError>
+    {
+        let start_frame_no = self.header.start_frame_no.get();
+        if frame_no < start_frame_no {
+            return Err(LogReadError::SnapshotRequired);
+        }
+
+        let end_frame_no = start_frame_no + self.header.frame_count.get();
+        if frame_no >= end_frame_no {
+            return Err(LogReadError::Ahead);
+        }
+
+        let available = (end_frame_no - frame_no) as usize;
+        let to_read = available.min(max_frames.max(1));
+        let start_offset = Self::absolute_byte_offset(frame_no - start_frame_no);
+        let mut buf = vec![0u8; to_read * Self::FRAME_SIZE];
+        match self.file.read_exact_at(&mut buf, start_offset) {
+            Ok(()) => Ok((buf, self.encryption.clone(), None)),
+            Err(err) if to_read == 1 => Err(LogReadError::Error(err.into())),
+            Err(_) => {
+                // Slow path: recover any valid leading frames before surfacing the exact error.
+                let mut valid_len = 0usize;
+                let mut trailing_err = None;
+                for i in 0..to_read {
+                    let frame_offset = start_offset + (i * Self::FRAME_SIZE) as u64;
+                    let slice = &mut buf[valid_len..valid_len + Self::FRAME_SIZE];
+                    match self.file.read_exact_at(slice, frame_offset) {
+                        Ok(()) => valid_len += Self::FRAME_SIZE,
+                        Err(e) => {
+                            trailing_err = Some(LogReadError::Error(e.into()));
+                            break;
+                        }
+                    }
+                }
+                if valid_len == 0 {
+                    return Err(trailing_err.unwrap());
+                }
+                buf.truncate(valid_len);
+                Ok((buf, self.encryption.clone(), trailing_err))
+            }
+        }
+    }
+
+    /// Reads `count` contiguous raw (undecrypted) frames starting at 0-based log index `start_idx`
+    /// into `buf` in a single `read_exact_at` syscall.
+    pub(crate) fn read_not_decrypted_frames_chunk_into(
+        &self,
+        start_idx: u64,
+        count: usize,
+        buf: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        buf.resize(count * Self::FRAME_SIZE, 0);
+        let offset = Self::absolute_byte_offset(start_idx);
+        self.file.read_exact_at(buf, offset)?;
+        Ok(())
     }
 
     fn should_compact(&self) -> bool {
@@ -409,14 +547,6 @@ impl LogFile {
         if let Some(encryption) = &self.encryption {
             encryption.decrypt(frame.page_mut())?;
         }
-        Ok(frame.into())
-    }
-
-    fn read_not_decrypted_frame_byte_offset_mut(&self, offset: u64) -> anyhow::Result<FrameMut> {
-        use zerocopy::FromZeroes;
-        let mut frame = FrameBorrowed::new_zeroed();
-        self.file.read_exact_at(frame.as_bytes_mut(), offset)?;
-
         Ok(frame.into())
     }
 
@@ -744,14 +874,18 @@ impl ReplicationLogger {
     }
 
     /// Write pages to the log, without updating the file header.
-    /// Returns the new frame count and checksum to commit
+    #[cfg(test)]
     pub(crate) fn write_pages(&self, pages: &[WalPage]) -> anyhow::Result<()> {
-        let mut log_file = self.log_file.write();
-        for page in pages.iter() {
-            log_file.push_page(page)?;
-        }
+        self.log_file.write().write_pages(pages)
+    }
 
-        Ok(())
+    /// Write raw WAL pages from an iterator without intermediate `WalPage` allocations,
+    /// setting `size_after` only on the final frame.
+    pub(crate) fn write_raw_pages<'a, I>(&self, pages: I, size_after: u32) -> anyhow::Result<()>
+    where
+        I: IntoIterator<Item = (u32, &'a [u8])>,
+    {
+        self.log_file.write().write_raw_pages(pages, size_after)
     }
 
     #[allow(dead_code)]
@@ -787,6 +921,42 @@ impl ReplicationLogger {
 
     pub fn get_frame(&self, frame_no: FrameNo) -> Result<Frame, LogReadError> {
         self.log_file.read().frame(frame_no)
+    }
+
+    /// Reads up to `max_frames` frames starting at `frame_no`.
+    ///
+    /// If decryption fails on a frame after at least one valid frame has been decoded,
+    /// returns the valid prefix together with the trailing error so callers deliver all
+    /// valid preceding frames in order before surfacing the error.
+    pub(crate) fn get_frames_batch(
+        &self,
+        frame_no: FrameNo,
+        max_frames: usize,
+    ) -> Result<(Vec<Frame>, Option<LogReadError>), LogReadError> {
+        use zerocopy::FromZeroes;
+
+        let (raw_buf, encryption, trailing_read_err) = self
+            .log_file
+            .read()
+            .read_raw_frames_batch(frame_no, max_frames)?;
+        let count = raw_buf.len() / LogFile::FRAME_SIZE;
+        let mut frames = Vec::with_capacity(count);
+        for chunk in raw_buf.chunks_exact(LogFile::FRAME_SIZE) {
+            let mut frame = FrameBorrowed::new_zeroed();
+            frame.as_bytes_mut().copy_from_slice(chunk);
+            if let Some(encryption) = &encryption {
+                if let Err(e) = encryption.decrypt(frame.page_mut()) {
+                    let err = LogReadError::Error(e.into());
+                    if frames.is_empty() {
+                        return Err(err);
+                    }
+                    return Ok((frames, Some(err)));
+                }
+            }
+            frames.push(Frame::from(FrameMut::from(frame)));
+        }
+
+        Ok((frames, trailing_read_err))
     }
 
     pub fn maybe_compact(&self) -> anyhow::Result<bool> {
@@ -883,6 +1053,7 @@ pub fn checkpoint_db(data_path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod test {
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     use libsql_sys::wal::{Sqlite3WalManager, WalManager};
 
@@ -1014,6 +1185,175 @@ mod test {
         assert_eq!(log_file.frames_iter().unwrap().count(), 5);
         log_file.commit().unwrap();
         assert_eq!(log_file.frames_iter().unwrap().count(), 6);
+    }
+
+    #[tokio::test]
+    async fn write_raw_pages_multi_chunk_crc_size_after_and_encryption() {
+        use libsql_sys::{Cipher, EncryptionConfig};
+
+        for encrypted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let enc = if encrypted {
+                Some(EncryptionConfig::new(
+                    Cipher::Aes256Cbc,
+                    Bytes::from_static(b"0123456789abcdef0123456789abcdef"),
+                ))
+            } else {
+                None
+            };
+            let logger = ReplicationLogger::open(
+                dir.path(),
+                1024 * 1024,
+                None,
+                false,
+                DEFAULT_AUTO_CHECKPOINT,
+                None,
+                "test".into(),
+                enc,
+            )
+            .unwrap();
+
+            // Span 3 chunks (> 2 * WRITE_BATCH_MAX_FRAMES = 512)
+            let count = LogFile::WRITE_BATCH_MAX_FRAMES * 2 + 17;
+            let buffers: Vec<Vec<u8>> = (0..count)
+                .map(|i| vec![((i * 31 + 7) & 0xff) as u8; LIBSQL_PAGE_SIZE as usize])
+                .collect();
+            let size_after = 777u32;
+
+            logger
+                .write_raw_pages(
+                    buffers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| ((i + 1) as u32, b.as_slice())),
+                    size_after,
+                )
+                .unwrap();
+            logger.commit().unwrap();
+
+            let log_file = logger.log_file.read();
+            assert_eq!(log_file.header().frame_count.get(), count as u64);
+
+            // Verify rolling CRC-64 chain, page data round-trip, and size_after only on final frame.
+            let mut running_crc = log_file.header().start_checksum.get();
+            for i in 0..count {
+                let frame = log_file.frame(i as u64).unwrap();
+                assert_eq!(frame.header().frame_no.get(), i as u64);
+                assert_eq!(frame.header().page_no.get(), (i + 1) as u32);
+                let expected_size_after = if i + 1 == count { size_after } else { 0 };
+                assert_eq!(frame.header().size_after.get(), expected_size_after);
+                assert_eq!(frame.page(), buffers[i].as_slice());
+
+                let mut digest = CRC_64_GO_ISO.digest_with_initial(running_crc);
+                digest.update(frame.page());
+                running_crc = digest.finalize();
+                assert_eq!(frame.header().checksum.get(), running_crc);
+            }
+        }
+    }
+
+    #[test]
+    fn write_pages_io_error_leaves_uncommitted_state_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallog");
+        // Create valid empty log file first, then reopen read-only to force pwrite EBADF.
+        {
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let _ = LogFile::new(f, 100, None, None).unwrap();
+        }
+        let ro_file = OpenOptions::new().read(true).open(&path).unwrap();
+        let mut log_file = LogFile::new(ro_file, 100, None, None).unwrap();
+        let page = vec![0x42u8; LIBSQL_PAGE_SIZE as usize];
+        let res = log_file.write_raw_pages(std::iter::once((1u32, page.as_slice())), 1);
+        assert!(res.is_err());
+        assert_eq!(log_file.uncommitted_frame_count, 0);
+        assert_eq!(log_file.uncommitted_checksum, log_file.commited_checksum);
+    }
+
+    #[tokio::test]
+    async fn write_pages_second_chunk_failure_sqlite_undo_and_retry_recovers_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = Arc::new(
+            ReplicationLogger::open(
+                dir.path(),
+                1024 * 1024,
+                None,
+                false,
+                DEFAULT_AUTO_CHECKPOINT,
+                None,
+                "test".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let wal = ReplicationLoggerWalWrapper::new(logger.clone());
+        let db = open_conn(
+            dir.path(),
+            Sqlite3WalManager::default().wrap(wal),
+            None,
+            None,
+        )
+        .unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, pad BLOB)", ())
+            .unwrap();
+        let committed_before = logger.log_file.read().header().frame_count.get();
+        let checksum_before = logger.log_file.read().commited_checksum;
+
+        // Inject a failure on the 2nd write chunk (after 256 frames have been written in chunk 1).
+        logger.log_file.write().fail_after_write_chunks = Some(1);
+
+        let payload = vec![0xCDu8; 3800];
+        db.execute("BEGIN", ()).unwrap();
+        {
+            let mut stmt = db.prepare("INSERT INTO t (pad) VALUES (?1)").unwrap();
+            for _ in 0..320 {
+                stmt.execute([payload.as_slice()]).unwrap();
+            }
+        }
+        // Commit spills > 256 dirty pages -> chunk 1 writes 256 frames, chunk 2 fails ->
+        // ReplicationLoggerWalWrapper returns SQLITE_IOERR -> SQLite calls xUndo -> rollback().
+        let commit_err = db.execute("COMMIT", ());
+        assert!(commit_err.is_err(), "expected COMMIT to fail on chunk 2");
+        let _ = db.execute("ROLLBACK", ());
+
+        {
+            let log = logger.log_file.read();
+            assert_eq!(log.header().frame_count.get(), committed_before);
+            assert_eq!(log.uncommitted_frame_count, 0);
+            assert_eq!(log.uncommitted_checksum, checksum_before);
+        }
+
+        // Clear fault injection and retry a multi-chunk transaction cleanly.
+        logger.log_file.write().fail_after_write_chunks = None;
+        db.execute("BEGIN", ()).unwrap();
+        {
+            let mut stmt = db.prepare("INSERT INTO t (pad) VALUES (?1)").unwrap();
+            for _ in 0..320 {
+                stmt.execute([payload.as_slice()]).unwrap();
+            }
+        }
+        db.execute("COMMIT", ()).unwrap();
+
+        let committed_after = logger.log_file.read().header().frame_count.get();
+        assert!(committed_after > committed_before + LogFile::WRITE_BATCH_MAX_FRAMES as u64);
+        drop(db);
+        drop(logger);
+
+        // Reopen the log file from disk and verify full header + rolling CRC-64 chain integrity.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("wallog"))
+            .unwrap();
+        let reopened = LogFile::new(file, 1024 * 1024, None, None).unwrap();
+        assert_eq!(reopened.header().frame_count.get(), committed_after);
+        let verified_crc = ReplicationLogger::compute_checksum(reopened.header(), &reopened).unwrap();
+        assert_eq!(verified_crc, reopened.commited_checksum);
     }
 
     #[tokio::test]

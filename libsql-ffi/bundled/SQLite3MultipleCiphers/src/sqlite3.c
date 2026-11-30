@@ -216609,42 +216609,203 @@ int diskAnnDropIndex(sqlite3 *db, const char *zDbSName, const char *zIdxName){
 }
 
 /*
- * Select random row from the shadow table and set its rowid to pRowid
- * returns SQLITE_DONE if no row found (this will be used to determine case when table is empty)
- * TODO: we need to make this selection procedure faster - now it works in linear time
-*/
+ * Sample an unbiased uniform 64-bit integer in [minRowid, maxRowid] inclusive.
+ * All range arithmetic is performed in unsigned 64-bit to avoid signed overflow
+ * across the full [INT64_MIN, INT64_MAX] range.
+ */
+static i64 diskAnnRandomRowidInRange(i64 minRowid, i64 maxRowid){
+  u64 span = (u64)maxRowid - (u64)minRowid;
+  u64 offset;
+  if( span == ((u64)-1) ){
+    sqlite3_randomness(sizeof(offset), &offset);
+  }else{
+    u64 range = span + 1;
+    u64 threshold = (0ULL - range) % range;
+    u64 rnd;
+    do {
+      sqlite3_randomness(sizeof(rnd), &rnd);
+    } while( rnd < threshold );
+    offset = rnd % range;
+  }
+  return (i64)((u64)minRowid + offset);
+}
+
+/*
+ * Select a random row from the shadow table in O(log N) time and set its rowid to pRowid.
+ * Returns SQLITE_DONE if no row is found (used by callers to detect an empty index).
+ *
+ * Sampling is uniform over the integer range [minRowid, maxRowid] (not row-rank uniform when
+ * rowids contain large gaps); on miss after up to 4 exact-hit probes, a 50/50 bidirectional
+ * neighbor seek (>= target ASC or <= target DESC) balances both sides of large gaps.
+ */
 static int diskAnnSelectRandomShadowRow(const DiskAnnIndex *pIndex, u64 *pRowid){
   int rc;
-  sqlite3_stmt *pStmt = NULL;
+  int attempt;
+  sqlite3_stmt *pMinStmt = NULL;
+  sqlite3_stmt *pMaxStmt = NULL;
+  sqlite3_stmt *pExactStmt = NULL;
+  sqlite3_stmt *pSuccStmt = NULL;
   char *zSql = NULL;
+  i64 minRowid = 0;
+  i64 maxRowid = 0;
+  i64 target = 0;
 
   zSql = sqlite3MPrintf(
     pIndex->db,
-    "SELECT rowid FROM \"%w\".%s LIMIT 1 OFFSET ABS(RANDOM()) %% MAX((SELECT COUNT(*) FROM \"%w\".%s), 1)",
-    pIndex->zDbSName, pIndex->zShadow, pIndex->zDbSName, pIndex->zShadow
+    "SELECT rowid FROM \"%w\".%s ORDER BY rowid ASC LIMIT 1",
+    pIndex->zDbSName, pIndex->zShadow
   );
   if( zSql == NULL ){
     rc = SQLITE_NOMEM_BKPT;
     goto out;
   }
-  rc = sqlite3_prepare_v2(pIndex->db, zSql, -1, &pStmt, 0);
+  rc = sqlite3_prepare_v2(pIndex->db, zSql, -1, &pMinStmt, 0);
+  sqlite3DbFree(pIndex->db, zSql);
+  zSql = NULL;
   if( rc != SQLITE_OK ){
     goto out;
   }
-  rc = sqlite3_step(pStmt);
+  rc = sqlite3_step(pMinStmt);
   if( rc != SQLITE_ROW ){
     goto out;
   }
+  assert( sqlite3_column_type(pMinStmt, 0) == SQLITE_INTEGER );
+  minRowid = sqlite3_column_int64(pMinStmt, 0);
+  /* Outer callers already hold a read transaction on pIndex->db; keeping pMinStmt active until
+  ** `out` also preserves a single read snapshot defensively if invoked standalone. */
 
-  assert( sqlite3_column_type(pStmt, 0) == SQLITE_INTEGER );
-  *pRowid = sqlite3_column_int64(pStmt, 0);
+  zSql = sqlite3MPrintf(
+    pIndex->db,
+    "SELECT rowid FROM \"%w\".%s ORDER BY rowid DESC LIMIT 1",
+    pIndex->zDbSName, pIndex->zShadow
+  );
+  if( zSql == NULL ){
+    rc = SQLITE_NOMEM_BKPT;
+    goto out;
+  }
+  rc = sqlite3_prepare_v2(pIndex->db, zSql, -1, &pMaxStmt, 0);
+  sqlite3DbFree(pIndex->db, zSql);
+  zSql = NULL;
+  if( rc != SQLITE_OK ){
+    goto out;
+  }
+  rc = sqlite3_step(pMaxStmt);
+  if( rc != SQLITE_ROW ){
+    goto out;
+  }
+  assert( sqlite3_column_type(pMaxStmt, 0) == SQLITE_INTEGER );
+  maxRowid = sqlite3_column_int64(pMaxStmt, 0);
 
-  // check that we has only single row matching the criteria (otherwise - this is a bug)
-  assert( sqlite3_step(pStmt) == SQLITE_DONE );
+  if( minRowid == maxRowid ){
+    *pRowid = (u64)minRowid;
+    rc = SQLITE_OK;
+    goto out;
+  }
+  if( minRowid > maxRowid ){
+    *pRowid = (u64)minRowid;
+    rc = SQLITE_OK;
+    goto out;
+  }
+
+  zSql = sqlite3MPrintf(
+    pIndex->db,
+    "SELECT rowid FROM \"%w\".%s WHERE rowid = ?1",
+    pIndex->zDbSName, pIndex->zShadow
+  );
+  if( zSql == NULL ){
+    rc = SQLITE_NOMEM_BKPT;
+    goto out;
+  }
+  rc = sqlite3_prepare_v2(pIndex->db, zSql, -1, &pExactStmt, 0);
+  sqlite3DbFree(pIndex->db, zSql);
+  zSql = NULL;
+  if( rc != SQLITE_OK ){
+    goto out;
+  }
+
+  for(attempt = 0; attempt < 4; attempt++){
+    target = diskAnnRandomRowidInRange(minRowid, maxRowid);
+    sqlite3_reset(pExactStmt);
+    rc = sqlite3_bind_int64(pExactStmt, 1, target);
+    if( rc != SQLITE_OK ){
+      goto out;
+    }
+    rc = sqlite3_step(pExactStmt);
+    if( rc == SQLITE_ROW ){
+      assert( sqlite3_column_type(pExactStmt, 0) == SQLITE_INTEGER );
+      *pRowid = (u64)sqlite3_column_int64(pExactStmt, 0);
+      rc = SQLITE_OK;
+      goto out;
+    }else if( rc != SQLITE_DONE ){
+      goto out;
+    }
+  }
+
+  /* Fallback: bidirectional neighbor seek at the last sampled target to avoid
+  ** directional skew across large gaps (50% >= target ASC, 50% <= target DESC). */
+  {
+    u8 dir = 0;
+    sqlite3_randomness(sizeof(dir), &dir);
+    if( (dir & 1) == 0 ){
+      zSql = sqlite3MPrintf(
+        pIndex->db,
+        "SELECT rowid FROM \"%w\".%s WHERE rowid >= ?1 ORDER BY rowid ASC LIMIT 1",
+        pIndex->zDbSName, pIndex->zShadow
+      );
+    }else{
+      zSql = sqlite3MPrintf(
+        pIndex->db,
+        "SELECT rowid FROM \"%w\".%s WHERE rowid <= ?1 ORDER BY rowid DESC LIMIT 1",
+        pIndex->zDbSName, pIndex->zShadow
+      );
+    }
+  }
+  if( zSql == NULL ){
+    rc = SQLITE_NOMEM_BKPT;
+    goto out;
+  }
+  rc = sqlite3_prepare_v2(pIndex->db, zSql, -1, &pSuccStmt, 0);
+  sqlite3DbFree(pIndex->db, zSql);
+  zSql = NULL;
+  if( rc != SQLITE_OK ){
+    goto out;
+  }
+  rc = sqlite3_bind_int64(pSuccStmt, 1, target);
+  if( rc != SQLITE_OK ){
+    goto out;
+  }
+  rc = sqlite3_step(pSuccStmt);
+  if( rc == SQLITE_ROW ){
+    assert( sqlite3_column_type(pSuccStmt, 0) == SQLITE_INTEGER );
+    *pRowid = (u64)sqlite3_column_int64(pSuccStmt, 0);
+    rc = SQLITE_OK;
+    goto out;
+  }else if( rc != SQLITE_DONE ){
+    goto out;
+  }
+
+  /* Wrap around to the current smallest rowid */
+  sqlite3_reset(pMinStmt);
+  rc = sqlite3_step(pMinStmt);
+  if( rc != SQLITE_ROW ){
+    goto out;
+  }
+  assert( sqlite3_column_type(pMinStmt, 0) == SQLITE_INTEGER );
+  *pRowid = (u64)sqlite3_column_int64(pMinStmt, 0);
   rc = SQLITE_OK;
+
 out:
-  if( pStmt != NULL ){
-    sqlite3_finalize(pStmt);
+  if( pSuccStmt != NULL ){
+    sqlite3_finalize(pSuccStmt);
+  }
+  if( pExactStmt != NULL ){
+    sqlite3_finalize(pExactStmt);
+  }
+  if( pMaxStmt != NULL ){
+    sqlite3_finalize(pMaxStmt);
+  }
+  if( pMinStmt != NULL ){
+    sqlite3_finalize(pMinStmt);
   }
   if( zSql != NULL ){
     sqlite3DbFree(pIndex->db, zSql);

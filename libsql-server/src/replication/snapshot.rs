@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::io::SeekFrom;
+use std::io::{SeekFrom, Write as _};
 use std::mem::size_of;
+use std::os::unix::prelude::FileExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -8,14 +9,14 @@ use std::time::Instant;
 
 use anyhow::{bail, Context};
 use futures::TryStreamExt;
-use libsql_replication::frame::FrameMut;
+use libsql_replication::frame::{FrameHeader, FrameMut};
 use libsql_replication::snapshot::{SnapshotFile, SnapshotFileHeader};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::ReusableBoxFuture;
 use uuid::Uuid;
-use zerocopy::AsBytes;
+use zerocopy::{AsBytes, FromBytes};
 
 use crate::namespace::NamespaceName;
 use crate::replication::primary::logger::LogFileHeader;
@@ -419,6 +420,39 @@ impl SnapshotMerger {
     }
 }
 
+/// Validates descending `frame_no`, updates snapshot header bounds, zeroes the frame's
+/// `size_after`, and returns `true` if `page_no` has not yet been written to the snapshot.
+fn record_snapshot_frame(
+    header: &mut SnapshotFileHeader,
+    seen_pages: &mut HashSet<u32>,
+    last_seen_frame_no: &mut u64,
+    frame_hdr: &mut FrameHeader,
+) -> bool {
+    let frame_no = frame_hdr.frame_no.get();
+    assert!(frame_no < *last_seen_frame_no);
+    *last_seen_frame_no = frame_no;
+
+    if frame_no < header.start_frame_no.get() {
+        header.start_frame_no = frame_hdr.frame_no;
+    }
+    if frame_no >= header.end_frame_no.get() {
+        header.end_frame_no = frame_hdr.frame_no;
+        header.size_after = frame_hdr.size_after;
+    }
+
+    // Set all frames as non-commit frames in a snapshot, and let the client decide when to
+    // commit. This is ok because the client will stream frames backward until caught up,
+    // and then commit.
+    frame_hdr.size_after = 0.into();
+
+    if seen_pages.insert(frame_hdr.page_no.get()) {
+        header.frame_count = (header.frame_count.get() + 1).into();
+        true
+    } else {
+        false
+    }
+}
+
 /// An utility to build a snapshots from log frames
 struct SnapshotBuilder {
     seen_pages: HashSet<u32>,
@@ -443,8 +477,10 @@ impl SnapshotBuilder {
     ) -> anyhow::Result<Self> {
         let snapshot_dir_path = snapshot_dir_path(db_path);
         std::fs::create_dir_all(&snapshot_dir_path)?;
-        let mut f =
-            tokio::io::BufWriter::new(async_tempfile::TempFile::new_in(db_path.join("tmp")).await?);
+        let mut f = tokio::io::BufWriter::with_capacity(
+            256 * 1024,
+            async_tempfile::TempFile::new_in(db_path.join("tmp")).await?,
+        );
         // reserve header space
         f.write_all(&[0; size_of::<SnapshotFileHeader>()]).await?;
 
@@ -480,27 +516,14 @@ impl SnapshotBuilder {
         tokio::pin!(frames);
         while let Some(frame) = frames.next().await {
             let mut frame = frame?;
-            assert!(frame.header().frame_no.get() < self.last_seen_frame_no);
-            self.last_seen_frame_no = frame.header().frame_no.get();
-            if frame.header().frame_no.get() < self.header.start_frame_no.get() {
-                self.header.start_frame_no = frame.header().frame_no;
-            }
-
-            if frame.header().frame_no.get() >= self.header.end_frame_no.get() {
-                self.header.end_frame_no = frame.header().frame_no;
-                self.header.size_after = frame.header().size_after;
-            }
-
-            // set all frames as non-commit frame in a snapshot, and let the client decide when to
-            // commit. This is ok because the client will stream frames backward until caught up,
-            // and then commit.
-            frame.header_mut().size_after = 0.into();
-
-            if !self.seen_pages.contains(&frame.header().page_no.get()) {
-                self.seen_pages.insert(frame.header().page_no.get());
+            if record_snapshot_frame(
+                &mut self.header,
+                &mut self.seen_pages,
+                &mut self.last_seen_frame_no,
+                frame.header_mut(),
+            ) {
                 let data = frame.as_bytes();
                 self.snapshot_file.write_all(data).await?;
-                self.header.frame_count = (self.header.frame_count.get() + 1).into();
             }
         }
 
@@ -547,6 +570,14 @@ impl SnapshotBuilder {
     }
 }
 
+const COMPACTION_CHUNK_FRAMES: usize = 256;
+const COMPACTION_WRITE_BUF_SIZE: usize = 1024 * 1024;
+
+#[cfg(test)]
+static COMPACTION_RUNTIME_BY_LOG_ID: once_cell::sync::Lazy<
+    parking_lot::Mutex<std::collections::HashMap<Uuid, tokio::runtime::Id>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
 async fn perform_compaction(
     db_path: &Path,
     file_to_compact: LogFile,
@@ -561,11 +592,107 @@ async fn perform_compaction(
         Uuid::from_u128(header.log_id.get()),
         header.start_frame_no,
     );
-    let mut builder = SnapshotBuilder::new(db_path, log_id, scripted_backup, namespace).await?;
-    builder
-        .append_frames(file_to_compact.into_not_decrypted_rev_stream_mut())
-        .await?;
-    builder.finish().await
+
+    let snapshot_dir = snapshot_dir_path(db_path);
+    tokio::fs::create_dir_all(&snapshot_dir).await?;
+    let temp_file = async_tempfile::TempFile::new_in(db_path.join("tmp")).await?;
+
+    // Dispatch on Tokio's general blocking pool (NOT `BLOCKING_RT`) so compaction can always
+    // make progress even if `BLOCKING_RT` query workers are blocked in `compactor.compact(...)`.
+    let (temp_file, snap_header) = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(async_tempfile::TempFile, SnapshotFileHeader)> {
+            #[cfg(test)]
+            {
+                COMPACTION_RUNTIME_BY_LOG_ID
+                    .lock()
+                    .insert(log_id, tokio::runtime::Handle::current().id());
+            }
+            let out_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(temp_file.file_path())?;
+            let mut writer =
+                std::io::BufWriter::with_capacity(COMPACTION_WRITE_BUF_SIZE, out_file);
+            // reserve header space
+            writer.write_all(&[0u8; size_of::<SnapshotFileHeader>()])?;
+
+            let mut snap_header = SnapshotFileHeader {
+                log_id: log_id.as_u128().into(),
+                start_frame_no: u64::MAX.into(),
+                end_frame_no: u64::MIN.into(),
+                frame_count: 0.into(),
+                size_after: 0.into(),
+                _pad: Default::default(),
+            };
+            let mut seen_pages = HashSet::new();
+            let mut last_seen_frame_no = u64::MAX;
+            let mut chunk_buf = Vec::new();
+            let mut remaining = file_to_compact.header().frame_count.get();
+
+            while remaining > 0 {
+                let batch = (remaining as usize).min(COMPACTION_CHUNK_FRAMES);
+                let start_idx = remaining - batch as u64;
+                file_to_compact.read_not_decrypted_frames_chunk_into(
+                    start_idx,
+                    batch,
+                    &mut chunk_buf,
+                )?;
+
+                for frame_bytes in chunk_buf.chunks_exact_mut(LogFile::FRAME_SIZE).rev() {
+                    let mut frame_hdr =
+                        FrameHeader::read_from(&frame_bytes[..size_of::<FrameHeader>()])
+                            .ok_or_else(|| anyhow::anyhow!("invalid frame header in log file"))?;
+                    if record_snapshot_frame(
+                        &mut snap_header,
+                        &mut seen_pages,
+                        &mut last_seen_frame_no,
+                        &mut frame_hdr,
+                    ) {
+                        frame_bytes[..size_of::<FrameHeader>()]
+                            .copy_from_slice(frame_hdr.as_bytes());
+                        writer.write_all(frame_bytes)?;
+                    }
+                }
+
+                remaining = start_idx;
+            }
+
+            writer.flush()?;
+            let out_file = writer.into_inner().map_err(|e| e.into_error())?;
+            out_file.write_all_at(snap_header.as_bytes(), 0)?;
+            out_file.sync_all()?;
+
+            Ok((temp_file, snap_header))
+        },
+    )
+    .await??;
+
+    let snapshot_name = format!(
+        "{}-{}-{}.snap",
+        Uuid::from_u128(snap_header.log_id.get()),
+        snap_header.start_frame_no,
+        snap_header.end_frame_no,
+    );
+
+    if let Some(manager) = scripted_backup {
+        manager
+            .register(
+                namespace,
+                snap_header.start_frame_no.into(),
+                snap_header.end_frame_no.into(),
+                temp_file.file_path(),
+                Uuid::from_u128(snap_header.log_id.get()),
+            )
+            .await?;
+    }
+
+    tokio::fs::rename(temp_file.file_path(), snapshot_dir.join(&snapshot_name)).await?;
+
+    Ok((
+        snapshot_name,
+        snap_header.frame_count.get(),
+        snap_header.size_after.get(),
+    ))
 }
 
 #[cfg(test)]
@@ -890,5 +1017,227 @@ mod test {
         }
 
         assert_eq!(expected_frame_no, 24);
+    }
+
+    #[tokio::test]
+    async fn perform_compaction_multi_chunk_matches_snapshot_builder_unencrypted_and_encrypted() {
+        use libsql_replication::frame::FrameBorrowed;
+        use libsql_sys::{Cipher, EncryptionConfig};
+        use zerocopy::FromZeroes;
+
+        for encrypted in [false, true] {
+            let encryptor = if encrypted {
+                Some(FrameEncryptor::new(EncryptionConfig::new(
+                    Cipher::Aes256Cbc,
+                    Bytes::from_static(b"0123456789abcdef0123456789abcdef"),
+                )))
+            } else {
+                None
+            };
+
+            let log_id = Uuid::new_v4();
+            let log_dir = tempdir().unwrap();
+            let log_path = log_dir.path().join("wallog");
+            // 300 unique pages (> COMPACTION_CHUNK_FRAMES = 256 and > 1 MiB BufWriter capacity)
+            // written across 650 frames (3 input chunks) so emitted newest versions span multiple
+            // input chunks AND overflow the 1 MiB snapshot write buffer.
+            let unique_pages: u32 = 300;
+            let total_frames: u32 = 650;
+
+            // Populate log with distinct payloads per frame so we can verify the newest version wins.
+            {
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(&log_path)
+                    .unwrap();
+                let mut log_file = LogFile::new(file, u64::MAX, None, encryptor.clone()).unwrap();
+                log_file.header.log_id = log_id.as_u128().into();
+                log_file.write_header().unwrap();
+
+                for f in 0..total_frames {
+                    let page_no = (f % unique_pages) + 1;
+                    let version = (f / unique_pages) as u8;
+                    let mut payload = vec![version; LIBSQL_PAGE_SIZE as usize];
+                    payload[0..4].copy_from_slice(&f.to_le_bytes());
+                    log_file
+                        .push_page(&WalPage {
+                            page_no,
+                            size_after: if f + 1 == total_frames { unique_pages } else { 0 },
+                            data: Bytes::from(payload),
+                        })
+                        .unwrap();
+                }
+                log_file.commit().unwrap();
+            }
+
+            // 1) Compact using the optimized chunked `perform_compaction`.
+            let out_compact = tempdir().unwrap();
+            std::fs::create_dir_all(out_compact.path().join("tmp")).unwrap();
+            let file_a = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&log_path)
+                .unwrap();
+            let log_a = LogFile::new(file_a, u64::MAX, None, encryptor.clone()).unwrap();
+            let (name_a, count_a, size_after_a) =
+                perform_compaction(out_compact.path(), log_a, log_id, "test".into(), None)
+                    .await
+                    .unwrap();
+            assert_eq!(count_a, unique_pages as u64);
+            assert_eq!(size_after_a, unique_pages);
+
+            // 2) Build reference snapshot using `SnapshotBuilder` over raw undecrypted frames in reverse.
+            let out_builder = tempdir().unwrap();
+            std::fs::create_dir_all(out_builder.path().join("tmp")).unwrap();
+            let file_b = std::fs::OpenOptions::new()
+                .read(true)
+                .open(&log_path)
+                .unwrap();
+            let mut raw_frames = Vec::with_capacity(total_frames as usize);
+            let header_len = std::mem::size_of::<LogFileHeader>() as u64;
+            for idx in (0..total_frames as u64).rev() {
+                let mut fb = FrameBorrowed::new_zeroed();
+                file_b
+                    .read_exact_at(fb.as_bytes_mut(), header_len + idx * LogFile::FRAME_SIZE as u64)
+                    .unwrap();
+                raw_frames.push(Ok(FrameMut::from(fb)));
+            }
+            let mut builder = SnapshotBuilder::new(out_builder.path(), log_id, None, "test".into())
+                .await
+                .unwrap();
+            builder
+                .append_frames(futures::stream::iter(raw_frames))
+                .await
+                .unwrap();
+            let (name_b, count_b, size_after_b) = builder.finish().await.unwrap();
+
+            assert_eq!(name_a, name_b);
+            assert_eq!(count_a, count_b);
+            assert_eq!(size_after_a, size_after_b);
+
+            let bytes_a = read(snapshot_dir_path(out_compact.path()).join(&name_a)).unwrap();
+            let bytes_b = read(snapshot_dir_path(out_builder.path()).join(&name_b)).unwrap();
+            assert_eq!(
+                bytes_a, bytes_b,
+                "chunked perform_compaction output must match SnapshotBuilder byte for byte (encrypted={encrypted})"
+            );
+
+            // Verify header fields and stream back via buffered SnapshotFile::into_stream_mut.
+            let snap_path = snapshot_dir_path(out_compact.path()).join(&name_a);
+            let snap = SnapshotFile::open(&snap_path, encryptor.clone()).await.unwrap();
+            assert_eq!(snap.header().start_frame_no.get(), 0);
+            assert_eq!(snap.header().end_frame_no.get(), (total_frames - 1) as u64);
+            assert_eq!(snap.header().frame_count.get(), unique_pages as u64);
+            assert_eq!(snap.header().size_after.get(), unique_pages);
+
+            let mut stream = std::pin::pin!(snap.into_stream_mut());
+            let mut expected_fno = (total_frames - 1) as u64;
+            let mut streamed = 0u32;
+            while let Some(frame) = stream.next().await {
+                let frame = frame.unwrap();
+                assert_eq!(frame.header().frame_no.get(), expected_fno);
+                assert_eq!(frame.header().size_after.get(), 0);
+                // Newest version of every page came from the final `unique_pages` frames.
+                let expected_page_no = ((expected_fno as u32) % unique_pages) + 1;
+                let expected_version = ((expected_fno as u32) / unique_pages) as u8;
+                assert_eq!(frame.header().page_no.get(), expected_page_no);
+                assert_eq!(&frame.page()[0..4], &(expected_fno as u32).to_le_bytes());
+                assert_eq!(frame.page()[4], expected_version);
+                expected_fno = expected_fno.saturating_sub(1);
+                streamed += 1;
+            }
+            assert_eq!(streamed, unique_pages);
+        }
+    }
+
+    #[test]
+    fn compaction_drains_full_queue_off_blocking_rt() {
+        // Run the compactor on a dedicated 1-blocking-thread runtime and saturate a separate
+        // 1-blocking-thread producer runtime with > channel capacity (8) queued logs, verifying
+        // both queue drainage and that compaction executes on the compactor runtime (never BLOCKING_RT).
+        let compactor_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let producer_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let compactor_rt_id = compactor_rt.handle().id();
+        let blocking_rt_id = crate::BLOCKING_RT.handle().id();
+        assert_ne!(compactor_rt_id, blocking_rt_id);
+
+        let tmp = tempdir().unwrap();
+        let log_id = Uuid::now_v7();
+        let to_compact_path = tmp.path().join("to_compact");
+        std::fs::create_dir_all(&to_compact_path).unwrap();
+
+        let compactor = compactor_rt.block_on(async {
+            LogCompactor::new(tmp.path(), log_id, None, "test".into()).unwrap()
+        });
+
+        // Queue 16 logs (> mpsc channel capacity 8) from the single blocking worker of producer_rt.
+        let total_logs = 16u64;
+        let to_compact_clone = to_compact_path.clone();
+        let compactor_clone = compactor.clone();
+        let producer = producer_rt.spawn_blocking(move || {
+            for fno in 0..total_logs {
+                let logfile_path = to_compact_clone.join(Uuid::new_v4().to_string());
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .read(true)
+                    .open(&logfile_path)
+                    .unwrap();
+                let mut logfile = LogFile::new(file, u64::MAX, None, None).unwrap();
+                logfile.header = LogFileHeader {
+                    log_id: log_id.as_u128().into(),
+                    start_frame_no: fno.into(),
+                    ..*logfile.header()
+                };
+                logfile.write_header().unwrap();
+                logfile
+                    .push_page(&WalPage {
+                        page_no: 1,
+                        size_after: 1,
+                        data: Bytes::from_static(&[0x11; LIBSQL_PAGE_SIZE as usize]),
+                    })
+                    .unwrap();
+                logfile.commit().unwrap();
+                compactor_clone.compact(logfile, logfile_path).unwrap();
+            }
+        });
+
+        compactor_rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), producer)
+                .await
+                .expect("compaction producer timed out")
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !dir_is_empty(&to_compact_path).await {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for queued compactions to drain");
+        });
+
+        let observed_id = COMPACTION_RUNTIME_BY_LOG_ID
+            .lock()
+            .remove(&log_id)
+            .expect("compaction should have executed for this log_id");
+        assert_eq!(
+            observed_id, compactor_rt_id,
+            "perform_compaction must run on the caller Tokio runtime, not BLOCKING_RT"
+        );
+        assert_ne!(observed_id, blocking_rt_id);
     }
 }

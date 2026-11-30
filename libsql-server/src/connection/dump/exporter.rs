@@ -393,24 +393,19 @@ struct Blob<'a>(&'a [u8]);
 
 impl Display for Blob<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "X'")?;
-        const ALPHABET: &[u8] = b"0123456789abcdef";
-        for byte in self.0 {
-            let s = [
-                ALPHABET[(*byte as usize >> 4) & 15],
-                ALPHABET[(*byte as usize) & 15],
-            ];
-
-            write!(
-                f,
-                "{}",
-                std::str::from_utf8(&s).map_err(|_| std::fmt::Error)?
-            )?;
+        f.write_str("X'")?;
+        const ALPHABET: &[u8; 16] = b"0123456789abcdef";
+        const CHUNK_BYTES: usize = 2048;
+        let mut buf = [0u8; CHUNK_BYTES * 2];
+        for chunk in self.0.chunks(CHUNK_BYTES) {
+            for (i, &byte) in chunk.iter().enumerate() {
+                buf[i * 2] = ALPHABET[(byte >> 4) as usize];
+                buf[i * 2 + 1] = ALPHABET[(byte & 0x0f) as usize];
+            }
+            let s = std::str::from_utf8(&buf[..chunk.len() * 2]).map_err(|_| std::fmt::Error)?;
+            f.write_str(s)?;
         }
-
-        write!(f, "'")?;
-
-        Ok(())
+        f.write_str("'")
     }
 }
 
@@ -506,6 +501,17 @@ mod test {
     fn blob_formatter() {
         assert_eq!("X'68656c6c6f0a'", Blob(b"hello\n").to_string());
         assert_eq!("X''", Blob(b"").to_string());
+
+        // Multi-chunk BLOB spanning > 8 KiB (non-multiple of chunk size)
+        let data: Vec<u8> = (0..9000usize).map(|i| (i & 0xff) as u8).collect();
+        let mut expected = String::with_capacity(3 + data.len() * 2);
+        expected.push_str("X'");
+        for b in &data {
+            use std::fmt::Write as _;
+            write!(&mut expected, "{b:02x}").unwrap();
+        }
+        expected.push('\'');
+        assert_eq!(expected, Blob(&data).to_string());
     }
 
     #[test]
