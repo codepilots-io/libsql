@@ -19,7 +19,6 @@ use crate::replication::FrameNo;
 use crate::stats::{Stats, StatsUpdateMessage};
 use crate::{Result, BLOCKING_RT};
 
-use super::config::DatabaseConfig;
 use super::program::{DescribeCol, DescribeParam, DescribeResponse, Program, Vm};
 
 pub type GetCurrentFrameNo = Arc<dyn Fn() -> Option<FrameNo> + Send + Sync + 'static>;
@@ -135,10 +134,6 @@ impl<W: Wal + Send + 'static> CoreConnection<W> {
 
     pub(super) fn raw(&self) -> &libsql_sys::Connection<W> {
         &self.conn
-    }
-
-    pub(super) fn config(&self) -> Arc<DatabaseConfig> {
-        self.config_store.get()
     }
 
     pub(super) async fn run_async<B: QueryResultBuilder>(

@@ -1,24 +1,19 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use libsql_sys::wal::wrapper::WrapWal;
 use libsql_sys::wal::Wal;
 use rusqlite::ffi::SQLITE_IOERR;
 
 use crate::replication::ReplicationLogger;
 
-use super::logger::WalPage;
-
 pub struct ReplicationLoggerWalWrapper {
     logger: Arc<ReplicationLogger>,
-    buffer: Vec<WalPage>,
 }
 
 impl Clone for ReplicationLoggerWalWrapper {
     fn clone(&self) -> Self {
         Self {
             logger: self.logger.clone(),
-            buffer: Vec::new(),
         }
     }
 }
@@ -43,11 +38,7 @@ impl<W: Wal> WrapWal<W> for ReplicationLoggerWalWrapper {
         sync_flags: std::ffi::c_int,
     ) -> libsql_sys::wal::Result<usize> {
         assert_eq!(page_size, 4096);
-        let iter = page_headers.iter();
-        for (page_no, data) in iter {
-            self.write_frame(page_no, data);
-        }
-        if let Err(e) = self.flush(size_after) {
+        if let Err(e) = self.logger.write_raw_pages(page_headers.iter(), size_after) {
             tracing::error!("error writing to replication log: {e}");
             // returning IO_ERR ensure that xUndo will be called by sqlite.
             return Err(rusqlite::ffi::Error::new(SQLITE_IOERR));
@@ -83,31 +74,7 @@ impl<W: Wal> WrapWal<W> for ReplicationLoggerWalWrapper {
 
 impl ReplicationLoggerWalWrapper {
     pub fn new(logger: Arc<ReplicationLogger>) -> Self {
-        Self {
-            logger,
-            buffer: Vec::new(),
-        }
-    }
-
-    fn write_frame(&mut self, page_no: u32, data: &[u8]) {
-        let entry = WalPage {
-            page_no,
-            size_after: 0,
-            data: Bytes::copy_from_slice(data),
-        };
-        self.buffer.push(entry);
-    }
-
-    /// write buffered pages to the logger, without committing.
-    fn flush(&mut self, size_after: u32) -> anyhow::Result<()> {
-        let Some(last_page) = self.buffer.last_mut() else {
-            return Ok(());
-        };
-        last_page.size_after = size_after;
-        self.logger.write_pages(&self.buffer)?;
-        self.buffer.clear();
-
-        Ok(())
+        Self { logger }
     }
 
     fn commit(&self) -> anyhow::Result<()> {
@@ -119,7 +86,6 @@ impl ReplicationLoggerWalWrapper {
 
     fn rollback(&mut self) {
         self.logger.log_file.write().rollback();
-        self.buffer.clear();
     }
 
     pub(crate) fn logger(&self) -> Arc<ReplicationLogger> {

@@ -349,18 +349,38 @@ fn unmark_expire(state: &mut ServerStreamState, stream_id: u64) {
     state.expire_queue.remove(&stream_id);
 }
 
+#[cfg(test)]
+static LAST_EXPIRE_DROP_RUNTIME_ID: parking_lot::Mutex<Option<tokio::runtime::Id>> =
+    parking_lot::Mutex::new(None);
+
 /// Handles stream expiration (and cleanup). The returned future is never resolved.
 pub async fn run_expire(server: &Server) {
     future::poll_fn(|cx| {
-        let mut state = server.stream_state.lock();
-        pump_expire(&mut state, cx);
+        let expired_streams = {
+            let mut state = server.stream_state.lock();
+            pump_expire(&mut state, cx)
+        };
+        if !expired_streams.is_empty() {
+            // Use Tokio's general blocking pool rather than BLOCKING_RT so expired
+            // connections and their semaphore permits are still released promptly even
+            // when query workers on BLOCKING_RT are saturated.
+            tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    *LAST_EXPIRE_DROP_RUNTIME_ID.lock() =
+                        Some(tokio::runtime::Handle::current().id());
+                }
+                drop(expired_streams);
+            });
+        }
         task::Poll::Pending
     })
     .await
 }
 
-fn pump_expire(state: &mut ServerStreamState, cx: &mut task::Context) {
+fn pump_expire(state: &mut ServerStreamState, cx: &mut task::Context) -> Vec<Box<Stream>> {
     let now = Instant::now();
+    let mut expired_streams = Vec::new();
 
     // expire all streams in the `expire_queue` that have passed their expiration time
     let wakeup_at = loop {
@@ -379,7 +399,9 @@ fn pump_expire(state: &mut ServerStreamState, cx: &mut task::Context) {
         match state.handles.get_mut(&stream_id) {
             Some(handle @ Handle::Available(_)) => {
                 STREAM_HANDLES_COUNT.decrement(1.0);
-                *handle = Handle::Expired;
+                if let Handle::Available(stream) = mem::replace(handle, Handle::Expired) {
+                    expired_streams.push(stream);
+                }
             }
             _ => continue,
         }
@@ -406,6 +428,8 @@ fn pump_expire(state: &mut ServerStreamState, cx: &mut task::Context) {
     state.expire_sleep.as_mut().reset(wakeup_at);
     state.expire_waker = Some(cx.waker().clone());
     let _: task::Poll<()> = state.expire_sleep.as_mut().poll(cx);
+
+    expired_streams
 }
 
 /// Rounds the `instant` to the next second. This is used to ensure that streams that expire close
@@ -421,5 +445,148 @@ impl StreamError {
         match self {
             Self::StreamExpired => "STREAM_EXPIRED",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pump_expire_returns_expired_streams_for_deferred_drop() {
+        let mut state = ServerStreamState::new();
+        let past = Instant::now() - Duration::from_secs(5);
+        let future_deadline = Instant::now() + Duration::from_secs(60);
+
+        state.handles.insert(
+            1,
+            Handle::Available(Box::new(Stream {
+                db: None,
+                sqls: HashMap::new(),
+                stream_id: 1,
+                baton_seq: 0,
+            })),
+        );
+        state.expire_queue.push(1, Reverse(past));
+
+        state.handles.insert(
+            2,
+            Handle::Available(Box::new(Stream {
+                db: None,
+                sqls: HashMap::new(),
+                stream_id: 2,
+                baton_seq: 0,
+            })),
+        );
+        state.expire_queue.push(2, Reverse(future_deadline));
+
+        let expired = future::poll_fn(|cx| task::Poll::Ready(pump_expire(&mut state, cx))).await;
+
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].stream_id, 1);
+        assert!(matches!(state.handles.get(&1), Some(Handle::Expired)));
+        assert!(matches!(state.handles.get(&2), Some(Handle::Available(_))));
+    }
+
+    #[tokio::test]
+    async fn run_expire_releases_tracked_connection_permit() {
+        use crate::connection::legacy::MakeLegacyConnection;
+        use crate::connection::MakeConnection as _;
+        use crate::namespace::meta_store::MetaStoreHandle;
+        use crate::namespace::replication_wal::make_replication_wal_wrapper;
+        use crate::replication::ReplicationLogger;
+        use crate::DEFAULT_AUTO_CHECKPOINT;
+        use libsql_sys::wal::Sqlite3WalManager;
+        use tokio::sync::Semaphore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let logger = Arc::new(
+            ReplicationLogger::open(
+                dir.path(),
+                1024 * 1024,
+                None,
+                false,
+                DEFAULT_AUTO_CHECKPOINT,
+                None,
+                "test".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let wal = make_replication_wal_wrapper(None, logger);
+        let maker = MakeLegacyConnection::new(
+            dir.path().to_owned(),
+            wal,
+            Default::default(),
+            Default::default(),
+            MetaStoreHandle::new_test(),
+            Arc::new([]),
+            1024 * 1024,
+            1024 * 1024,
+            DEFAULT_AUTO_CHECKPOINT,
+            Arc::new(|| None),
+            None,
+            Default::default(),
+            Arc::new(|_| unreachable!()),
+            Arc::new(Sqlite3WalManager::default),
+        )
+        .await
+        .unwrap();
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let throttled = maker.throttled(
+            semaphore.clone(),
+            Some(Duration::from_secs(5)),
+            1024 * 1024,
+            4,
+            true,
+        );
+
+        let conn = throttled.create().await.unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let server = Arc::new(Server::new(None));
+        {
+            let mut state = server.stream_state.lock();
+            let past = Instant::now() - Duration::from_secs(5);
+            state.handles.insert(
+                42,
+                Handle::Available(Box::new(Stream {
+                    db: Some(Arc::new(Connection::Primary(conn))),
+                    sqls: HashMap::new(),
+                    stream_id: 42,
+                    baton_seq: 0,
+                })),
+            );
+            state.expire_queue.push(42, Reverse(past));
+        }
+
+        let server_task = server.clone();
+        let expire_task = tokio::spawn(async move {
+            run_expire(&server_task).await;
+        });
+
+        // Expiring stream 42 must drop its TrackedConnection and release the single permit so
+        // creating a new throttled connection succeeds promptly.
+        let new_conn = tokio::time::timeout(Duration::from_secs(5), throttled.create())
+            .await
+            .expect("timed out waiting for expired stream to release connection permit")
+            .unwrap();
+        drop(new_conn);
+        expire_task.abort();
+
+        assert!(matches!(
+            server.stream_state.lock().handles.get(&42),
+            Some(Handle::Expired)
+        ));
+        let drop_rt_id = LAST_EXPIRE_DROP_RUNTIME_ID
+            .lock()
+            .expect("expired stream drop should have run");
+        assert_eq!(
+            drop_rt_id,
+            tokio::runtime::Handle::current().id(),
+            "expired stream drop must run on the caller Tokio runtime, not BLOCKING_RT"
+        );
+        assert_ne!(drop_rt_id, crate::BLOCKING_RT.handle().id());
     }
 }
